@@ -31,6 +31,7 @@ class CarAPIVWWeb extends IPSModule
         $this->RegisterAttributeString('VwLoginState', 'legacy');
         $this->RegisterAttributeString('VwMaskedEmail', '');
         $this->RegisterAttributeString('ConfiguredVIN', '');
+        $this->RegisterAttributeString('LastLoggedVwError', '');
         $this->RegisterAttributeInteger('PollBlockedUntil', 0);
         $this->RegisterTimer('VwPoll', 0, 'SCAVW_Poll(' . $this->InstanceID . ');');
     }
@@ -38,7 +39,9 @@ class CarAPIVWWeb extends IPSModule
     public function ApplyChanges(): void
     {
         parent::ApplyChanges();
+        $this->RegisterVariableBoolean('LoginRequired', 'VW-Anmeldung erforderlich', '', 200);
         if (!$this->ReadPropertyBoolean('TestEnabled')) {
+            $this->updateLoginRequired();
             $this->schedulePoll();
             return;
         }
@@ -73,6 +76,7 @@ class CarAPIVWWeb extends IPSModule
             }
             $position += 10;
         }
+        $this->updateLoginRequired();
         $this->schedulePoll();
     }
 
@@ -134,7 +138,7 @@ class CarAPIVWWeb extends IPSModule
             $active => $email === '' ? 'Bei VW angemeldet' : 'Bei VW angemeldet als ' . $email,
             $pending => 'VW-Anmeldung wartet auf den E-Mail-Code',
             is_array($challenge) => 'VW-E-Mail-Code abgelaufen. Bitte erneut anmelden.',
-            default => 'Bei VW nicht angemeldet'
+            default => 'VW-Anmeldung erforderlich. Bitte bei VW anmelden.'
         };
         return [
             'SessionStatus' => ['caption' => $status],
@@ -154,6 +158,14 @@ class CarAPIVWWeb extends IPSModule
         $state = $this->ReadAttributeString('VwLoginState');
         return $state === 'signedIn' || ($state === 'legacy' && $this->ReadPropertyBoolean('TestEnabled')
             && $this->GetValue('FetchedAt') > 0);
+    }
+
+    private function updateLoginRequired(): void
+    {
+        $required = $this->ReadPropertyBoolean('TestEnabled') && !$this->isSignedIn();
+        if ($this->GetValue('LoginRequired') !== $required) {
+            $this->SetValue('LoginRequired', $required);
+        }
     }
 
     private function refreshLoginFields(array $before): void
@@ -384,8 +396,9 @@ class CarAPIVWWeb extends IPSModule
             $message = 'Lokale VW-Sitzung gelöscht.';
             if ($this->ReadPropertyBoolean('TestEnabled')) {
                 $this->SetValue('StateOfChargeAvailable', false);
-                $this->SetValue('FetchStatus', $message);
+                $this->SetValue('FetchStatus', $message . ' Bitte erneut bei VW anmelden.');
             }
+            $this->updateLoginRequired();
             $this->refreshLoginFields($before);
             return $message;
         } finally {
@@ -404,33 +417,37 @@ class CarAPIVWWeb extends IPSModule
         }
         $client = null;
         $before = null;
+        $message = null;
+        $failed = false;
         try {
             $before = $this->loginFields();
             if ($newSession && !$before['LoginButton']['enabled']) {
-                $message = $this->isSignedIn() ? 'Bei VW ist bereits eine Sitzung aktiv.' : 'Bitte zuerst den VW-E-Mail-Code bestätigen.';
-                return $message;
+                return $this->isSignedIn() ? 'Bei VW ist bereits eine Sitzung aktiv.' : 'Bitte zuerst den VW-E-Mail-Code bestätigen.';
             }
             if ($this->ReadAttributeInteger('PollBlockedUntil') > time()) {
-                $message = 'VW begrenzt gerade die Anfragen (HTTP 429). Der Abruf pausiert.';
-                return $message;
+                return 'VW begrenzt gerade die Anfragen (HTTP 429). Der Abruf pausiert.';
             }
             $cookies = $newSession ? [] : json_decode($this->ReadAttributeString('VwCookies'), true);
             $client = new CarAPIVWWebClient(is_array($cookies) ? $cookies : []);
             $message = $operation($client);
         } catch (CarAPIVWRateLimit $error) {
+            $failed = true;
             $this->WriteAttributeInteger('PollBlockedUntil', time() + $error->retryAfterSeconds);
             $message = $error->getMessage();
         } catch (CarAPIVWLoginRequired $error) {
+            $failed = true;
             $client = null;
             $this->resetLoginState();
             $this->SetValue('StateOfChargeAvailable', false);
-            $message = $error->getMessage();
+            $message = 'Erneute VW-Anmeldung erforderlich. ' . $error->getMessage();
         } catch (RuntimeException $error) {
+            $failed = true;
             $message = $error->getMessage();
             if ($reading) {
                 $this->SetValue('StateOfChargeAvailable', false);
             }
         } catch (Throwable $error) {
+            $failed = true;
             $message = 'Die VW-Anfrage konnte nicht verarbeitet werden.';
             if ($reading) {
                 $this->SetValue('StateOfChargeAvailable', false);
@@ -440,7 +457,17 @@ class CarAPIVWWeb extends IPSModule
                 if ($client !== null) {
                     $this->WriteAttributeString('VwCookies', json_encode($client->cookies(), JSON_INVALID_UTF8_SUBSTITUTE));
                 }
-                $this->SetValue('FetchStatus', $message);
+                if ($message !== null) {
+                    $this->SetValue('FetchStatus', $message);
+                    $errorMessage = $failed ? $message : '';
+                    if ($errorMessage !== $this->ReadAttributeString('LastLoggedVwError')) {
+                        if ($failed) {
+                            IPS_LogMessage('Car API VW (#' . $this->InstanceID . ')', $errorMessage);
+                        }
+                        $this->WriteAttributeString('LastLoggedVwError', $errorMessage);
+                    }
+                }
+                $this->updateLoginRequired();
                 if ($before !== null) {
                     $this->refreshLoginFields($before);
                 }

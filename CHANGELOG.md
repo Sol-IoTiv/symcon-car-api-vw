@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8
+
+- Zeigt an, wenn die VW-Anmeldung oder eine Bestätigung erforderlich ist.
+- Protokolliert den VW-HTTP-Status und verfügbare Fehlercodes im Symcon-Systemprotokoll.
+- Behält die Sitzung bei vorübergehenden VW-Fehlern und versucht den Abruf im nächsten Intervall erneut.
+
 ## 0.7
 
 - Richtet den automatischen Abruf an der Uhrzeit aus. Im Fünf-Minuten-Takt sind die Abrufe zur Minute 00, 05, 10 und so weiter fällig.

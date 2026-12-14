@@ -18,6 +18,10 @@ final class CarAPIVWWebClient
     private const IDENTITY = 'https://identity.vwgroup.io';
     private const HOME = self::PORTAL . '/de/besitzer-und-nutzer/myvolkswagen.html';
     private const AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
+    private const LOGIN_REQUIRED_ERRORS = [
+        'login_required', 'interaction_required', 'consent_required', 'account_selection_required',
+        'mfa_required', 'access_denied', 'invalid_grant', 'invalid_token', 'unauthorized'
+    ];
 
     private $curl;
     private array $systemCookies;
@@ -71,7 +75,7 @@ final class CarAPIVWWebClient
             ]));
         }
 
-        return $this->finishLogin($page);
+        return $this->finishLogin($page, 'VW-Anmeldung');
     }
 
     public function confirm(array $challenge, string $code): ?array
@@ -88,28 +92,28 @@ final class CarAPIVWWebClient
         }
         $fields['code'] = $code;
 
-        return $this->finishLogin($this->follow($this->request($url, $fields)));
+        return $this->finishLogin($this->follow($this->request($url, $fields)), 'VW-E-Mail-Code bestätigen');
     }
 
     public function charging(string $vin): array
     {
         $response = $this->vehicleResponse('vwag-weconnect', $vin, 'charging/status');
-        if (in_array($response['status'], [301, 302, 303, 307, 308, 401, 412, 428], true)) {
-            $challenge = $this->finishLogin($this->follow($this->request($this->loginUrl())));
-            if ($challenge !== null) {
-                throw new CarAPIVWLoginRequired('VW verlangt eine erneute Anmeldung im Modulformular.');
-            }
+        if (in_array($response['status'], [301, 302, 303, 307, 308, 401, 412, 428], true)
+            || ($response['status'] !== 200 && $this->requiresLogin($response))) {
+            $step = 'Automatische VW-Sitzungserneuerung nach HTTP ' . $response['status'];
+            $this->finishLogin($this->follow($this->request($this->loginUrl())), $step, false);
             $response = $this->vehicleResponse('vwag-weconnect', $vin, 'charging/status');
-            if ($response['status'] === 401) {
-                throw new CarAPIVWLoginRequired('VW verlangt eine erneute Anmeldung im Modulformular.');
+            if ($response['status'] !== 200 && $this->requiresLogin($response)) {
+                throw new CarAPIVWLoginRequired($this->responseDiagnostic($response, 'Ladeabruf nach Sitzungserneuerung'));
             }
         }
         if ($response['status'] !== 200) {
-            throw new RuntimeException('VW-Ladeabruf fehlgeschlagen (HTTP ' . $response['status'] . ').');
+            throw new RuntimeException($this->responseDiagnostic($response, 'VW-Ladeabruf fehlgeschlagen'));
         }
         $data = json_decode($response['body'], true)['data'] ?? null;
         if (!is_array($data['batteryStatus'] ?? null)) {
-            throw new RuntimeException('VW hat keinen Akkustatus geliefert. Ist die FIN dem Konto zugeordnet?');
+            throw new RuntimeException($this->responseDiagnostic($response, 'VW hat keinen Akkustatus geliefert')
+                . ' Ist die FIN dem Konto zugeordnet?');
         }
 
         return $data;
@@ -198,19 +202,81 @@ final class CarAPIVWWebClient
         ], '', '&', PHP_QUERY_RFC3986);
     }
 
-    private function finishLogin(array $page): ?array
+    private function finishLogin(array $page, string $step, bool $allowEmailChallenge = true): ?array
     {
         $path = parse_url($page['url'], PHP_URL_PATH) ?? '';
         $host = parse_url($page['url'], PHP_URL_HOST);
-        if ($page['status'] === 200 && $host === 'identity.vwgroup.io' && str_contains($path, '/u/mfa-email-challenge')) {
-            return $this->emailChallenge($page['url'], $page['body']);
+        $emailChallenge = $host === 'identity.vwgroup.io' && str_contains($path, '/u/mfa-email-challenge');
+        $loginPage = $host === 'identity.vwgroup.io' && ($path === '/u/login' || str_starts_with($path, '/u/login/'));
+        $consentPage = $host === 'identity.vwgroup.io' && in_array($path, ['/u/consent', '/consent'], true);
+        $onPortal = $host === 'www.volkswagen.de' && str_ends_with($path, '/myvolkswagen.html');
+        $destination = match (true) {
+            $emailChallenge => 'VW ID fordert E-Mail-Bestätigung',
+            $loginPage => 'VW ID zeigt die Anmeldeseite',
+            $consentPage => 'VW ID zeigt die Zustimmungsseite',
+            $onPortal => 'myVolkswagen',
+            $host === 'identity.vwgroup.io' => 'andere VW-ID-Seite',
+            default => 'andere VW-Portalseite'
+        };
+        if ($page['status'] === 200 && $emailChallenge) {
+            if ($allowEmailChallenge) {
+                return $this->emailChallenge($page['url'], $page['body']);
+            }
+            throw new CarAPIVWLoginRequired($this->responseDiagnostic($page, $step, $destination));
         }
         parse_str(parse_url($page['url'], PHP_URL_QUERY) ?? '', $query);
-        if (isset($query['error']) || $page['status'] !== 200 || $host !== 'www.volkswagen.de'
-            || !str_ends_with($path, '/myvolkswagen.html')) {
-            throw new CarAPIVWLoginRequired('VW-Anmeldung nicht abgeschlossen. Prüfe den Login und offene Bestätigungen in myVolkswagen.');
+        if (!isset($query['error']) && $page['status'] === 200 && $onPortal) {
+            return null;
         }
-        return null;
+        $diagnostic = $this->responseDiagnostic($page, $step, $destination);
+        if ($this->requiresLogin($page, $loginPage || $consentPage)) {
+            throw new CarAPIVWLoginRequired($diagnostic);
+        }
+        throw new RuntimeException($diagnostic);
+    }
+
+    private function requiresLogin(array $response, bool $interactivePage = false): bool
+    {
+        $codes = array_map('strtolower', $this->responseErrorCodes($response));
+        if ($response['status'] >= 500 || array_intersect(['server_error', 'temporarily_unavailable'], $codes) !== []) {
+            return false;
+        }
+        return $response['status'] === 401 || ($response['status'] === 200 && $interactivePage)
+            || array_intersect(self::LOGIN_REQUIRED_ERRORS, $codes) !== [];
+    }
+
+    private function responseDiagnostic(array $response, string $step, string $destination = ''): string
+    {
+        $details = ['HTTP ' . $response['status']];
+        if ($destination !== '') {
+            $details[] = $destination;
+        }
+        foreach ($this->responseErrorCodes($response) as $name => $code) {
+            $details[] = $name . '=' . $code;
+        }
+        return $step . ' (' . implode(', ', $details) . ').';
+    }
+
+    private function responseErrorCodes(array $response): array
+    {
+        parse_str(parse_url($response['url'], PHP_URL_QUERY) ?? '', $query);
+        $body = json_decode($response['body'], true);
+        $error = $body['error'] ?? null;
+        $details = is_array($error) ? $error : ($body['errors'][0] ?? []);
+        $codes = [
+            'OAuth-Fehler' => $query['error'] ?? null,
+            'VW-Fehlercode' => $query['error_code'] ?? $query['errorCode'] ?? $body['errorCode']
+                ?? $details['code'] ?? $details['errorCode']
+                ?? (is_string($error) ? $error : ($response['status'] >= 400 ? ($body['code'] ?? null) : null))
+        ];
+        // Keep only structured error codes. URLs, free-text descriptions and response bodies may contain credentials.
+        return array_map('strval', array_filter($codes, static function ($code): bool {
+            if (!is_string($code) && !is_int($code)) {
+                return false;
+            }
+            return strlen((string) $code) <= 48
+                && preg_match('/^(?:[0-9]{1,8}|[a-z][a-z0-9]{0,23}(?:[_.:-][a-z0-9]{1,24})+|unauthorized|forbidden)$/iD', (string) $code) === 1;
+        }));
     }
 
     private function emailChallenge(string $url, string $html): array

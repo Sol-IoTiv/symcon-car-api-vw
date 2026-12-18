@@ -24,19 +24,15 @@ MIT-Lizenz.
 
 ## ❤️ Unterstützung
 
-Du möchtest die Weiterentwicklung unterstützen? Wir freuen uns über eine kleine Spende:
+Wenn dir dieses Projekt hilft, kannst du [die Weiterentwicklung über PayPal unterstützen](https://paypal.me/pesensie).
 
 <table>
   <tr>
     <td align="center">
-      <a href="https://www.paypal.com/donate/?business=PR9P7V7RMFHFQ&no_recurring=0&item_name=Spende+als+Dankesch%C3%B6n+f%C3%BCr+die+Modulentwicklung+Symcon&currency_code=EUR" target="_blank" rel="noopener noreferrer">
-        <img src="imgs/paypal_logo.png" alt="Spenden mit PayPal" style="max-width: 300px;">
-      </a>
+      <a href="https://paypal.me/pesensie"><img src="imgs/paypal_logo.png" alt="Mit PayPal spenden" width="360"></a>
     </td>
     <td align="center">
-      <a href="https://www.paypal.com/donate/?business=PR9P7V7RMFHFQ&no_recurring=0&item_name=Spende+als+Dankesch%C3%B6n+f%C3%BCr+die+Modulentwicklung+Symcon&currency_code=EUR" target="_blank" rel="noopener noreferrer">
-        <img src="imgs/paypal_qr.png" alt="QR-Code zur PayPal-Spende" style="max-width: 200px;">
-      </a>
+      <a href="https://paypal.me/pesensie"><img src="imgs/paypal_qr.png" alt="QR-Code zu PayPal.Me für @pesensie" width="132"></a>
     </td>
   </tr>
 </table>
